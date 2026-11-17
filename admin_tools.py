@@ -3,6 +3,142 @@ import csv
 import datetime
 import shutil
 import os
+import time
+import glob
+
+def check_for_onedrive_conflicts(base_dir):
+    # Alerts immediately if OneDrive created any -COMPUTERNAME conflict forks.
+    computer_name = os.environ.get('COMPUTERNAME', '')
+    if not computer_name:
+        return
+
+    search_dirs = [
+        os.path.join(base_dir, "Live_Data_Feeds"),
+        os.path.join(base_dir, "System_Backups")
+    ]
+    
+    conflicts = []
+    for folder in search_dirs:
+        if os.path.exists(folder):
+            # Look for any file containing -COMPUTERNAME
+            pattern = os.path.join(folder, f"*{computer_name}*")
+            conflicts.extend(glob.glob(pattern))
+            
+    if conflicts:
+        print("\n" + "!"*60)
+        print("CRITICAL ONEDRIVE SYNC CONFLICT DETECTED!")
+        print("OneDrive created duplicate conflict files. Dashboard may be stale:")
+        for c in conflicts:
+            print(f"  -> {os.path.basename(c)}")
+        print("Fix: Verify the newest DB, overwrite the main file, and delete these duplicates.")
+        print("!"*60 + "\n")
+
+def sync_from_cloud():
+    user_profile = os.environ.get('USERPROFILE')
+    base_dir = os.path.join(user_profile, "OneDrive - University of Central Florida", "UCFTeam-SARC_GRP - SARC", "Technology Assistant", "Equipment Tracking")
+    onedrive_db = os.path.join(base_dir, "System_Backups", "inventory_backup.db")
+    local_db = 'inventory.db'
+
+    print("Checking for cloud database updates...")
+    check_for_onedrive_conflicts(base_dir)
+    
+    if not os.path.exists(onedrive_db):
+        print("No cloud backup found in OneDrive. Proceeding with local only.")
+        return
+
+    try:
+        cloud_time = os.path.getmtime(onedrive_db)
+        local_time = os.path.getmtime(local_db) if os.path.exists(local_db) else 0
+
+        if cloud_time > local_time:
+            print("\nALERT: A newer database version exists in the cloud!")
+            choice = input("Do you want to PULL the latest database from OneDrive? (Y/N): ").strip().upper()
+            if choice == 'Y':
+                shutil.copyfile(onedrive_db, local_db)
+                print("SUCCESS: Local database updated from cloud.")
+            else:
+                print("WARNING: Proceeding with an OUTDATED local database. Overwrites may occur.")
+        else:
+            print("Local database is up to date.")
+            
+    except Exception as e:
+        print(f"OFFLINE WARNING: Could not sync from cloud. Proceed with caution. ({e})")
+
+def backup_to_cloud():
+    user_profile = os.environ.get('USERPROFILE')
+    base_dir = os.path.join(user_profile, "OneDrive - University of Central Florida", "UCFTeam-SARC_GRP - SARC", "Technology Assistant", "Equipment Tracking")
+    
+    onedrive_live = os.path.join(base_dir, "Live_Data_Feeds", "SARC_Live_Inventory.csv")
+    onedrive_bulk = os.path.join(base_dir, "Live_Data_Feeds", "SARC_Live_Bulk.csv")
+    onedrive_history = os.path.join(base_dir, "Live_Data_Feeds", "SARC_History_Log.csv")
+    onedrive_admin = os.path.join(base_dir, "Live_Data_Feeds", "SARC_Admin_Log.csv")
+    onedrive_db = os.path.join(base_dir, "System_Backups", "inventory_backup.db")
+    
+    conn = connect_db()
+    cursor = conn.cursor()
+    
+    # Retry up to 3 times if OneDrive is momentarily holding a sync lock
+    for attempt in range(3):
+        try:
+            # 1. Export Live Serialized View
+            cursor.execute("SELECT * FROM vw_dashboard_live")
+            with open(onedrive_live, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow([d[0] for d in cursor.description])
+                writer.writerows(cursor.fetchall())
+                
+            # 2. Export Live Bulk Table
+            cursor.execute("SELECT item_name, quantity, category, notes, last_updated FROM bulk_assets")
+            with open(onedrive_bulk, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow([d[0] for d in cursor.description])
+                writer.writerows(cursor.fetchall())
+                
+            # 3. Export History Ledger
+            cursor.execute('''
+                SELECT l.time_out AS Timestamp, l.action_out AS Action, l.barcode_id AS Target, l.ucf_id AS UCF_ID, u.name AS Name, l.duration AS Details
+                FROM loans l
+                LEFT JOIN users u ON l.ucf_id = u.ucf_id
+                WHERE l.time_out IS NOT NULL
+                UNION ALL
+                SELECT l.time_in AS Timestamp, l.action_in AS Action, l.barcode_id AS Target, l.ucf_id AS UCF_ID, u.name AS Name, l.attached_bulk AS Details
+                FROM loans l
+                LEFT JOIN users u ON l.ucf_id = u.ucf_id
+                WHERE l.time_in IS NOT NULL
+                UNION ALL
+                SELECT timestamp AS Timestamp, action_type AS Action, item_name AS Target, ucf_id AS UCF_ID, student_name AS Name, CAST(qty_change AS TEXT) AS Details
+                FROM bulk_transactions
+                ORDER BY Timestamp DESC
+            ''')
+            with open(onedrive_history, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(['Timestamp', 'Action', 'Target', 'UCF_ID', 'Name', 'Details'])
+                writer.writerows(cursor.fetchall())
+
+            # 4. Export Admin Logs
+            cursor.execute("SELECT timestamp, operator, action, target_barcode, details FROM admin_logs ORDER BY timestamp DESC")
+            with open(onedrive_admin, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(['Timestamp', 'Operator', 'Action', 'Target Barcode', 'Details'])
+                writer.writerows(cursor.fetchall())
+                
+            # 5. Backup the raw DB using copyfile (avoids metadata clashes with SharePoint)
+            shutil.copyfile('inventory.db', onedrive_db)
+            print("Data Pipeline Synced: Views and DB backed up to OneDrive.")
+            break # Success, exit retry loop
+            
+        except PermissionError:
+            if attempt < 2:
+                print(f"OneDrive/Excel lock detected, retrying in 1 second ({attempt + 1}/3)...")
+                time.sleep(1)
+            else:
+                print("\nWARNING: Cloud sync skipped due to persistent file lock. Local DB is safe.")
+        except Exception as e:
+            print(f"\nWARNING: Cloud sync failed: {e}")
+            break
+
+    conn.close()
+    check_for_onedrive_conflicts(base_dir)
 
 def connect_db():
     return sqlite3.connect('inventory.db')
@@ -24,102 +160,6 @@ def log_admin_action(action, barcode, details):
     finally:
         conn.close()
 
-def backup_to_cloud():
-    user_profile = os.environ.get('USERPROFILE')
-    base_dir = os.path.join(user_profile, "OneDrive - University of Central Florida", "UCFTeam-SARC_GRP - SARC", "Technology Assistant", "Equipment Tracking")
-    
-    # 4 Data Endpoints
-    onedrive_live = os.path.join(base_dir, "Live_Data_Feeds", "SARC_Live_Inventory.csv")
-    onedrive_bulk = os.path.join(base_dir, "Live_Data_Feeds", "SARC_Live_Bulk.csv")
-    onedrive_history = os.path.join(base_dir, "Live_Data_Feeds", "SARC_History_Log.csv")
-    onedrive_admin = os.path.join(base_dir, "Live_Data_Feeds", "SARC_Admin_Log.csv")
-    
-    onedrive_db = os.path.join(base_dir, "System_Backups", "inventory_backup.db")
-    
-    conn = connect_db()
-    cursor = conn.cursor()
-    
-    try:
-        # 1. Export Live Serialized View
-        cursor.execute("SELECT * FROM vw_dashboard_live")
-        with open(onedrive_live, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow([d[0] for d in cursor.description])
-            writer.writerows(cursor.fetchall())
-            
-        # 2. Export Live Bulk Table
-        cursor.execute("SELECT item_name, quantity, category, notes, last_updated FROM bulk_assets")
-        with open(onedrive_bulk, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow([d[0] for d in cursor.description])
-            writer.writerows(cursor.fetchall())
-            
-        # 3. Export History Ledger 
-        cursor.execute('''
-            SELECT l.time_out AS Timestamp, 'CHECK-OUT' AS Action, l.barcode_id AS Target, l.ucf_id AS UCF_ID, u.name AS Name, l.duration AS Details
-            FROM loans l
-            LEFT JOIN users u ON l.ucf_id = u.ucf_id
-            WHERE l.time_out IS NOT NULL
-            UNION ALL
-            SELECT l.time_in AS Timestamp, 'RETURN' AS Action, l.barcode_id AS Target, l.ucf_id AS UCF_ID, u.name AS Name, l.attached_bulk AS Details
-            FROM loans l
-            LEFT JOIN users u ON l.ucf_id = u.ucf_id
-            WHERE l.time_in IS NOT NULL
-            UNION ALL
-            SELECT timestamp AS Timestamp, action_type AS Action, item_name AS Target, ucf_id AS UCF_ID, student_name AS Name, CAST(qty_change AS TEXT) AS Details
-            FROM bulk_transactions
-            ORDER BY Timestamp DESC
-        ''')
-        with open(onedrive_history, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(['Timestamp', 'Action', 'Target', 'UCF_ID', 'Name', 'Details'])
-            writer.writerows(cursor.fetchall())
-
-        # 4. Export Admin Logs
-        cursor.execute("SELECT timestamp, operator, action, target_barcode, details FROM admin_logs ORDER BY timestamp DESC")
-        with open(onedrive_admin, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(['Timestamp', 'Operator', 'Action', 'Target Barcode', 'Details'])
-            writer.writerows(cursor.fetchall())
-            
-        # 5. Backup the raw DB
-        shutil.copy2('inventory.db', onedrive_db)
-        print("Data Pipeline Synced: Views and DB backed up to OneDrive.")
-        
-    except Exception as e:
-        print(f"\nWARNING: Cloud sync failed: {e}")
-    finally:
-        conn.close()
-
-def sync_from_cloud():
-    user_profile = os.environ.get('USERPROFILE')
-    onedrive_db = os.path.join(user_profile, "OneDrive - University of Central Florida", "UCFTeam-SARC_GRP - SARC", "Technology Assistant", "Equipment Tracking", "System_Backups", "inventory_backup.db")
-    local_db = 'inventory.db'
-
-    print(" Checking for cloud database updates...")
-    
-    if not os.path.exists(onedrive_db):
-        print(" No cloud backup found in OneDrive. Proceeding with local only.")
-        return
-
-    try:
-        cloud_time = os.path.getmtime(onedrive_db)
-        local_time = os.path.getmtime(local_db) if os.path.exists(local_db) else 0
-
-        # If the OneDrive file was modified more recently than the local file
-        if cloud_time > local_time:
-            print("\n ALERT: A newer database version exists in the cloud!")
-            choice = input("Do you want to PULL the latest database from OneDrive? (Y/N): ").strip().upper()
-            if choice == 'Y':
-                shutil.copy2(onedrive_db, local_db)
-                print(" SUCCESS: Local database updated from cloud.")
-            else:
-                print(" WARNING: You are proceeding with an OUTDATED local database. Overwrites may occur.")
-        else:
-            print(" Local database is up to date.")
-            
-    except Exception as e:
-        print(f" OFFLINE WARNING: Could not sync from cloud. Proceed with caution. ({e})")
 
 def add_new_asset():
     print("\n--- INGEST NEW SERIALIZED ASSET ---")
