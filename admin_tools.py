@@ -5,6 +5,7 @@ import shutil
 import os
 import time
 import glob
+import hashlib
 
 def check_for_onedrive_conflicts(base_dir):
     # Alerts immediately if OneDrive created any -COMPUTERNAME conflict forks.
@@ -33,6 +34,14 @@ def check_for_onedrive_conflicts(base_dir):
         print("Fix: Verify the newest DB, overwrite the main file, and delete these duplicates.")
         print("!"*60 + "\n")
 
+def get_file_hash(filepath):
+    """Returns the SHA-256 hash of a file to check exact content equality."""
+    hasher = hashlib.sha256()
+    with open(filepath, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
 def sync_from_cloud():
     user_profile = os.environ.get('USERPROFILE')
     base_dir = os.path.join(user_profile, "OneDrive - University of Central Florida", "UCFTeam-SARC_GRP - SARC", "Technology Assistant", "Equipment Tracking")
@@ -47,6 +56,12 @@ def sync_from_cloud():
         return
 
     try:
+        # 1. Compare exact contents first (immune to copyfile timestamp shifts)
+        if os.path.exists(local_db) and get_file_hash(local_db) == get_file_hash(onedrive_db):
+            print("Local database is up to date (verified identical to cloud).")
+            return
+
+        # 2. Contents actually differ -> compare timestamps
         cloud_time = os.path.getmtime(onedrive_db)
         local_time = os.path.getmtime(local_db) if os.path.exists(local_db) else 0
 
@@ -59,8 +74,13 @@ def sync_from_cloud():
             else:
                 print("WARNING: Proceeding with an OUTDATED local database. Overwrites may occur.")
         else:
-            print("Local database is up to date.")
-            
+            print("\nNOTE: Local database differs from cloud, and local is newer.")
+            print("If you made offline changes here, run Backup to Cloud to push them.")
+            choice = input("Otherwise, overwrite local and PULL from cloud anyway? (Y/N): ").strip().upper()
+            if choice == 'Y':
+                shutil.copyfile(onedrive_db, local_db)
+                print("SUCCESS: Local database overwritten with cloud version.")
+                
     except Exception as e:
         print(f"OFFLINE WARNING: Could not sync from cloud. Proceed with caution. ({e})")
 
