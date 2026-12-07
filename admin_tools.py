@@ -7,6 +7,71 @@ import time
 import glob
 import hashlib
 
+def manage_item_notes():
+    print("\n--- MANAGE ITEM NOTES ---")
+    barcode_id = input("Enter Barcode ID (e.g., SARC-iPad-05): ").strip()
+    
+    conn = connect_db()
+    cursor = conn.cursor()
+    
+    cursor.execute("SELECT brand_model, notes FROM equipment WHERE barcode_id = ?", (barcode_id,))
+    result = cursor.fetchone()
+    
+    if not result:
+        print(f"ERROR: {barcode_id} not found in database.")
+        conn.close()
+        return
+        
+    model, old_notes = result
+    display_notes = old_notes if old_notes and old_notes.strip() else "(None)"
+    
+    print(f"\nFound: {barcode_id} ({model})")
+    print(f"Current Notes: {display_notes}\n")
+    print("1. Append a new timestamped note (keeps existing text)")
+    print("2. Overwrite notes completely (clean up resolved flags)")
+    print("3. Clear all notes")
+    print("4. Cancel")
+    
+    choice = input("Select option (1-4): ").strip()
+    
+    if choice == '4':
+        conn.close()
+        return
+        
+    current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    
+    if choice == '1':
+        addition = input("Enter note to append: ").strip()
+        if not addition:
+            print("Empty note. Canceled.")
+            conn.close()
+            return
+        formatted = f"[{today_str}: {addition}]"
+        new_notes = f"{old_notes} | {formatted}" if old_notes and old_notes.strip() else formatted
+    elif choice == '2':
+        new_notes = input("Enter the full replacement note text: ").strip()
+    elif choice == '3':
+        confirm = input("Are you sure you want to clear all notes on this item? (Y/N): ").strip().upper()
+        if confirm != 'Y':
+            print("Canceled.")
+            conn.close()
+            return
+        new_notes = ""
+    else:
+        print("Invalid option.")
+        conn.close()
+        return
+        
+    cursor.execute("UPDATE equipment SET notes = ?, last_updated = ? WHERE barcode_id = ?", (new_notes, current_time, barcode_id))
+    conn.commit()
+    conn.close()
+    
+    print(f"SUCCESS: Notes updated for {barcode_id}.")
+    print(f"New Notes: {new_notes if new_notes else '(None)'}")
+    log_admin_action("EDIT_NOTES", barcode_id, f"Old: '{old_notes}' -> New: '{new_notes}'")
+    backup_to_cloud()
+
 def check_for_onedrive_conflicts(base_dir):
     # Alerts immediately if OneDrive created any -COMPUTERNAME conflict forks.
     computer_name = os.environ.get('COMPUTERNAME', '')
@@ -402,11 +467,12 @@ def main():
         print("3. Surplus or Delete Asset")
         print("4. Update Service Tag or Default Kit")
         print("5. Correct User UCF ID (Global Replace)")
-        print("6. Sync Changes from Cloud")
-        print("7. Backup Changes to Cloud")
-        print("8. Exit")
+        print("6. Manage Item Notes")
+        print("7. Sync Changes from Cloud")
+        print("8. Backup Changes to Cloud")
+        print("9. Exit")
         
-        choice = input("\nSelect option (1-8): ").strip()
+        choice = input("\nSelect option (1-9): ").strip()
         
         if choice == '1':
             add_new_asset()
@@ -419,10 +485,12 @@ def main():
         elif choice == '5':
             correct_user_ucf_id()
         elif choice == '6':
-            sync_from_cloud()
+            manage_item_notes()
         elif choice == '7':
-            backup_to_cloud()
+            sync_from_cloud()
         elif choice == '8':
+            backup_to_cloud()
+        elif choice == '9':
             print("Exiting Admin Control Panel.")
             break
         else:
